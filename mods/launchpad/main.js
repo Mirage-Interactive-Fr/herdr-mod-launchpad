@@ -144,70 +144,98 @@ export default class Launchpad extends View {
   init(_props, cx) {
     this.projects = null; // null: not scanned yet
     this.sig = null;
-    this.scanning = false;
+    this.gen = 0;
     this.openMenu = null;
     this.deep = localStorage.getItem("launchpad.deep") === "1";
-    this.rootKey = null;
     if (checking()) return;
     // The tab bar lists the panels in shared("workspace.panels"); add ours like Files/Changes.
     const panels = shared("workspace.panels") ?? ["files", "changes"];
     if (Array.isArray(panels) && !panels.includes("launchpad")) setShared("workspace.panels", [...panels, "launchpad"]);
     this.armedKey = null;
+    this.wantKey = null;
     this.watch = null;
-    cx.spawn(async (cx) => { this.onRoot(cx); });
+    cx.spawn(async (cx) => { await this.drive(cx); });
   }
 
-  // Arm the scan for the shown root: rescan now, then watch it (local) or poll it
-  // (remote) until another root shows. Called from render, which re-runs whenever
-  // live data changes — a space switch re-renders, so this fires at once, no loop.
-  onRoot(cx) {
+  // Called from render (cheap, no cx): note the shown root for the driver task.
+  // Render re-runs whenever live data changes, so a space switch is noted at once.
+  noteRoot() {
     if (checking()) return;
     const ctx = spaceRoot();
-    const key = ctx ? `${ctx.machine ?? ""}\n${ctx.root}` : "";
-    if (!ctx || key === this.armedKey) return;
-    this.armedKey = key;
-    if (this.watch) { this.watch.cancel(); this.watch = null; }
-    cx.spawn(async (cx2) => {
-      await this.rescan(cx2);
-      if (ctx.machine || !ctx.root) {
-        while (this.armedKey === key) {
-          await cx2.sleep(4000);
-          if (this.armedKey !== key) return;
-          await this.rescan(cx2);
-        }
-        return;
-      }
-      for (;;) {
-        if (this.armedKey !== key) return;
-        const w = watchFolder(ctx.root);
-        this.watch = w;
-        await w.catch(() => []);
-        if (this.watch !== w) return;
-        this.watch = null;
-        await this.rescan(cx2);
-      }
-    });
+    if (ctx) this.wantKey = `${ctx.machine ?? ""}\n${ctx.root}`;
   }
 
-  async rescan(cx) {
-    const ctx = spaceRoot();
-    if (!ctx) return;
-    const key = `${ctx.machine ?? ""}\n${ctx.root}`;
-    // Phase 0: a new space/root clears the panel at once, before the find answers.
-    if (key !== this.rootKey) {
-      this.rootKey = key;
-      if (this.projects?.length || this.scanError) {
-        this.projects = null;
-        this.sig = null;
-        this.scanError = null;
-        cx.notify();
+  // The one scan driver: arms the noted root, scans it, then watches it (local)
+  // or polls it (remote) until render notes another root. It runs in a single
+  // task started from init — never spawned from render, whose cx cannot start
+  // tasks, which is how scans used to get lost on a space switch.
+  async drive(cx) {
+    for (;;) {
+      const want = this.wantKey;
+      if (want && want !== this.armedKey) {
+        const ctx = spaceRoot();
+        const key = ctx ? `${ctx.machine ?? ""}\n${ctx.root}` : "";
+        if (ctx && key && key !== this.armedKey) {
+          this.armedKey = key;
+          // Phase 0: a new space/root clears the panel at once, before the find answers.
+          if (this.projects !== null || this.scanError) {
+            this.projects = null;
+            this.sig = null;
+            this.scanError = null;
+            cx.notify();
+          }
+          if (this.watch) { this.watch.cancel(); this.watch = null; }
+          await this.rescan(cx, ctx, key);
+          if (ctx.machine || !ctx.root) {
+            // Remote (or no) root: poll every 4 s, reacting to a switch within 500 ms.
+            while (this.wantKey === key) {
+              for (let i = 0; i < 8 && this.wantKey === key; i++) await cx.sleep(500);
+              if (this.wantKey !== key) break;
+              await this.rescan(cx, ctx, key);
+            }
+          } else {
+            // Local root: rescan on every folder change. The 500 ms race keeps the
+            // loop responsive to a space switch even while no change is pending —
+            // the watch promise alone would park here until the folder changes.
+            let w = null;
+            for (;;) {
+              if (this.wantKey !== key) break;
+              if (!w) {
+                try { w = watchFolder(ctx.root); this.watch = w; } catch { w = null; }
+              }
+              if (w) {
+                const changed = await Promise.race([w.catch(() => true), cx.sleep(500).then(() => false)]);
+                if (!changed) continue;
+                if (this.watch !== w) break;
+                this.watch = null;
+                w = null;
+                await this.rescan(cx, ctx, key);
+              } else {
+                await cx.sleep(4000);
+                if (this.wantKey !== key) break;
+                await this.rescan(cx, ctx, key);
+              }
+            }
+          }
+        }
       }
+      await cx.sleep(100);
     }
-    if (this.scanning) return;
-    this.scanning = true;
+  }
+
+  async rescan(cx, ctx = spaceRoot(), key = ctx ? `${ctx.machine ?? ""}\n${ctx.root}` : "") {
+    if (!ctx || !key) return;
+    // Only the armed root is scanned; a scan for any other root returns at once,
+    // without stamping, so it can never invalidate the armed root's in-flight scan.
+    if (key !== this.armedKey) return;
+    // Every scan of the armed root is stamped; only the latest may paint, so
+    // overlapping scans (refresh, watch events) can never leave a stale panel.
+    const gen = (this.gen = (this.gen ?? 0) + 1);
+    const fresh = () => gen === this.gen && key === this.armedKey;
     try {
       // Phase 1: the find alone paints the rows at once; configs load right after.
       const paths = await findLaunchPaths(ctx.root, ctx.machine, this.deep);
+      if (!fresh()) return;
       const prev = new Map((this.projects ?? []).map((p) => [p.launchPath, p]));
       const projects = paths.map((launchPath) => {
         const sub = launchPath.replace(/\/\.vscode\/launch\.json$/, "");
@@ -226,6 +254,7 @@ export default class Launchpad extends View {
       for (const p of projects) {
         const old = prev.get(p.launchPath);
         const { configs, error } = await loadConfigs(ctx.machine, p.launchPath);
+        if (!fresh()) return;
         if (JSON.stringify([error, (configs ?? []).map((c) => c.name)])
             !== JSON.stringify([old?.error ?? null, (old?.configs ?? []).map((c) => c.name)])) {
           p.configs = configs;
@@ -235,13 +264,11 @@ export default class Launchpad extends View {
       }
       if (changed) cx.notify();
     } catch (e) {
-      if (this.projects === null) {
+      if (fresh() && this.projects === null) {
         this.projects = [];
         this.scanError = String(e?.message ?? e);
         cx.notify();
       }
-    } finally {
-      this.scanning = false;
     }
   }
 
@@ -362,7 +389,7 @@ export default class Launchpad extends View {
   }
 
   render(cx) {
-    this.onRoot(cx);
+    this.noteRoot();
     const t = theme();
     const ctx = spaceRoot();
     const projects = this.projects;
